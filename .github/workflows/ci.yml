@@ -61,6 +61,8 @@ jobs:
 
   smoke-test:
     runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,8 +70,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
-      # The same uv the publish job runs (release-please.yml), so every PR exercises that
-      # resolution: without this it would run for the first time on a real release.
+      # The same uv the release's build and publish jobs run (release-please.yml), so every PR
+      # exercises that resolution: without this it would run for the first time on a real release.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           cache-dependency-glob: uv.lock
@@ -80,3 +82,41 @@ jobs:
       # plain `uv run` syncs again with the default groups and puts the dev group back.
       - run: uv sync --frozen --no-dev
       - run: uv run --no-sync python -c "from gmail_mcp.server import mcp; print('import ok')"
+      # The release's build job: `uv build`, then the upload right after it. The `verify` job
+      # below downloads this artifact the way the release's verify and publish jobs do.
+      - run: uv build
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The release's `verify` job, step for step, on the smoke test's artifact (a test keeps the two
+  # identical): download by the artifact ID with no permissions, then install each distribution
+  # in a fresh environment and import the server. So the release's handoff and checks run on
+  # every PR, not first on a real release.
+  verify:
+    needs: smoke-test
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      # An empty ID would make download-artifact fetch every artifact of the run.
+      - env:
+          ARTIFACT_ID: ${{ needs.smoke-test.outputs.artifact-id }}
+        run: echo "$ARTIFACT_ID" | grep -qxE '[0-9]+'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.smoke-test.outputs.artifact-id }}
+          path: dist/
+      # No checkout, so no .python-version here: `python-version` sets UV_PYTHON to the same
+      # version (a test keeps the two equal).
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          version: latest-known
+          require-checksums: true
+          python-version: "3.13"
+      - run: uv run --isolated --no-project --with dist/*.whl python -c "from gmail_mcp.server import mcp; print('wheel ok')"
+      - run: uv run --isolated --no-project --with dist/*.tar.gz python -c "from gmail_mcp.server import mcp; print('sdist ok')"

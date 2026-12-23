@@ -67,6 +67,8 @@ dev = [
     "mypy>=1.14",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
+    # tests/test_workflows.py parses the workflows to read each job's effective permissions.
+    "pyyaml>=6.0",
 ]
 
 [tool.pytest.ini_options]
