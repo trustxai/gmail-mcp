@@ -153,6 +153,10 @@ def test_the_smoke_test_imports_the_server_without_dev_dependencies() -> None:
     job = _jobs(CI_WORKFLOW.read_text(encoding="utf-8"))["smoke-test"]
     syncs = [line.strip() for line in job.splitlines() if line.strip().startswith("- run: uv sync")]
     assert syncs == ["- run: uv sync --frozen --no-dev"]
+    # A plain `uv run` syncs again with the default groups, dev included.
+    runs = [line.strip() for line in job.splitlines() if line.strip().startswith("- run: uv run")]
+    assert runs, "the smoke test runs the import check"
+    assert all(run.startswith("- run: uv run --no-sync ") for run in runs), runs
 
 
 def test_release_please_ignores_pull_request_overrides() -> None:

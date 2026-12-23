@@ -76,6 +76,7 @@ jobs:
           version: latest-known
           require-checksums: true
       # Runtime dependencies only: `uv sync` installs the dev group by default, which would
-      # hide a runtime import that only a dev tool pulls in.
+      # hide a runtime import that only a dev tool pulls in. `--no-sync` on the run, because a
+      # plain `uv run` syncs again with the default groups and puts the dev group back.
       - run: uv sync --frozen --no-dev
-      - run: uv run python -c "from gmail_mcp.server import mcp; print('import ok')"
+      - run: uv run --no-sync python -c "from gmail_mcp.server import mcp; print('import ok')"
