@@ -11,16 +11,18 @@ from the inputs alone, and a breaking change would cut 1.0.0). The distributions
 `build` job that cannot mint the OIDC token and runs nothing but `uv build`, because that
 installs and runs the build backend from PyPI; the `publish` job, the only one with
 `id-token: write`, checks nothing out and builds nothing: it downloads, by artifact ID, exactly
-what `build` uploaded (a replaced artifact gets a new ID) and runs `uv publish`. Both release jobs
-run setup-uv with `enable-cache: false`, so neither restores a cache another job saved, and
-with `version: latest-known` + `require-checksums: true` and no `checksum:` override, so the
-uv they run is one whose SHA-256 ships inside the pinned setup-uv.
+what `build` uploaded (a replaced artifact gets a new ID) and runs `uv publish`, and only after
+a `verify` job, with no permissions, installs each distribution and imports the server (the
+only check of those files: release PRs start no CI). The release jobs run setup-uv with
+`enable-cache: false`, so none restores a cache another job saved, and with
+`version: latest-known` + `require-checksums: true` and no `checksum:` override, so the uv they
+run is one whose SHA-256 ships inside the pinned setup-uv.
 
 And four that keep the rest honest: CI keys the uv cache on uv.lock (release-please rewrites
 pyproject.toml on every release), the smoke test imports the server with runtime dependencies
-only and then builds and imports both distributions, a `dist-handoff` job downloads its
-artifact by ID the way `publish` does, and release-please takes versions and changelog from
-commits, never from a PR body.
+only and builds and uploads the distributions as the release's build job does, CI's `verify`
+job runs the release's `verify` step for step on that artifact, and release-please takes
+versions and changelog from commits, never from a PR body.
 Dependabot moves all the pins in one PR, a week after each release.
 """
 
@@ -52,11 +54,19 @@ _ENABLE_CACHE_FALSE_RE = re.compile(r"^\s+enable-cache:\s*false\s*$", re.MULTILI
 _RUN_RE = re.compile(r"^\s+-?\s*run:\s*(.+?)\s*$", re.MULTILINE)
 _SETUP_UV = "astral-sh/setup-uv@"
 _RELEASE_GATE = "if: ${{ needs.release-please.outputs.releases_created == 'true' }}"
-# The jobs whose output reaches PyPI: `build` makes the distributions, `publish` uploads them.
-RELEASE_JOBS = ("build", "publish")
-# Every job that installs the uv a release runs: the two release jobs, and the smoke test that
-# exercises the same setup on every PR.
-CHECKSUMMED_UV_JOBS = [(RELEASE_WORKFLOW, "build"), (RELEASE_WORKFLOW, "publish"), (CI_WORKFLOW, "smoke-test")]
+# The jobs between a release and PyPI: `build` makes the distributions, `verify` imports them,
+# `publish` uploads them.
+RELEASE_JOBS = ("build", "verify", "publish")
+# Every job that installs the uv a release runs: the release jobs, and the CI jobs that exercise
+# the same setup on every PR.
+CHECKSUMMED_UV_JOBS = [
+    *((RELEASE_WORKFLOW, job) for job in RELEASE_JOBS),
+    (CI_WORKFLOW, "smoke-test"),
+    (CI_WORKFLOW, "verify"),
+]
+# The step before each download by ID: an empty ID would make download-artifact fetch every
+# artifact of the run.
+_ID_GUARD = "echo \"$ARTIFACT_ID\" | grep -qxE '[0-9]+'"
 
 
 def _jobs(text: str) -> dict[str, str]:
@@ -117,6 +127,13 @@ def _assert_hands_off_dist_by_id(workflow: Path, producer: str, consumer: str) -
         step for step in jobs[consumer]["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@")
     ]
     assert len(downloads) == 1, f"{where}: {consumer} downloads one artifact"
+    consumer_steps = jobs[consumer]["steps"]
+    first_download = consumer_steps.index(downloads[0])
+    expected_id = "${{ needs." + producer + ".outputs.artifact-id }}"
+    assert first_download > 0 and consumer_steps[first_download - 1] == {
+        "env": {"ARTIFACT_ID": expected_id},
+        "run": _ID_GUARD,
+    }, f"{where}: {consumer} checks the ID is a number right before the download (empty downloads everything)"
     assert downloads[0]["with"] == {
         "artifact-ids": "${{ needs." + producer + ".outputs.artifact-id }}",
         "path": "dist/",
@@ -202,7 +219,7 @@ def test_the_publish_job_runs_no_build_and_no_repository_code() -> None:
     # nothing from the repository and nothing fetched at build time runs where the token exists.
     publish = _jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["publish"]
     assert _actions(publish) == ["actions/download-artifact", "astral-sh/setup-uv"]
-    assert _runs(publish) == ["uv publish"]
+    assert _runs(publish) == [_ID_GUARD, "uv publish"]
 
 
 def test_the_publish_job_uploads_only_what_the_build_job_built() -> None:
@@ -212,32 +229,66 @@ def test_the_publish_job_uploads_only_what_the_build_job_built() -> None:
             f"release-please.yml/{name} runs only when release-please cut a release"
         )
     assert re.search(r"^    needs:\s*release-please\s*$", jobs["build"], re.MULTILINE)
-    assert re.search(r"^    needs:\s*\[release-please, build\]\s*$", jobs["publish"], re.MULTILINE)
+    assert re.search(r"^    needs:\s*\[release-please, build\]\s*$", jobs["verify"], re.MULTILINE)
+    assert re.search(r"^    needs:\s*\[release-please, build, verify\]\s*$", jobs["publish"], re.MULTILINE), (
+        "publish waits for verify: a distribution that does not import is never published"
+    )
+    _assert_hands_off_dist_by_id(RELEASE_WORKFLOW, "build", "verify")
     _assert_hands_off_dist_by_id(RELEASE_WORKFLOW, "build", "publish")
 
 
 def test_the_build_job_runs_nothing_but_the_build() -> None:
-    # Whatever runs in `build` can reach the runner's artifact token. The checks that install the
-    # built distributions (and their unpinned dependencies) run in CI's smoke test instead.
-    assert _runs(_jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["build"]) == ["uv build"]
+    # Whatever runs in `build` sits next to the artifact before it is uploaded. The checks that
+    # install the built distributions (and their unpinned dependencies) run in `verify`.
+    build = _jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["build"]
+    assert _runs(build) == ["uv build"]
+    assert _actions(build) == [
+        "actions/checkout",
+        "actions/setup-python",
+        "astral-sh/setup-uv",
+        "actions/upload-artifact",
+    ]
 
 
-def test_ci_runs_the_publish_handoff_on_every_pr() -> None:
-    _assert_hands_off_dist_by_id(CI_WORKFLOW, "smoke-test", "dist-handoff")
-    handoff = _workflow(CI_WORKFLOW)["jobs"]["dist-handoff"]
-    assert handoff["permissions"] == {}, "the handoff job downloads with no token permissions, like publish"
-    # The same pinned artifact actions as the release, so CI exercises what a release will run.
+def test_the_verify_job_imports_each_distribution_with_no_permissions() -> None:
+    # The imports install the runtime dependencies from PyPI, unpinned: no token, and a download
+    # of its own, so at worst it deletes the artifact and the download by ID in publish fails.
+    verify = _workflow(RELEASE_WORKFLOW)["jobs"]["verify"]
+    assert verify["permissions"] == {}, "verify holds no token permissions"
+    runs = [step["run"] for step in verify["steps"] if "run" in step]
+    for dist in ("dist/*.whl", "dist/*.tar.gz"):
+        assert any(run.startswith(f"uv run --isolated --no-project --with {dist} python -c ") for run in runs), (
+            f"verify imports the server from {dist} in a fresh environment"
+        )
+    # No checkout, so no .python-version: setup-uv's `python-version` sets UV_PYTHON instead.
+    (setup_uv,) = [step for step in verify["steps"] if str(step.get("uses", "")).startswith(_SETUP_UV)]
+    python_version = (REPO_ROOT / ".python-version").read_text(encoding="utf-8").strip()
+    assert setup_uv["with"]["python-version"] == python_version, "verify imports on the project's Python"
+
+
+def test_ci_runs_the_release_verify_job_on_every_pr() -> None:
+    # Release PRs start no CI, so CI's `verify` is what exercises the release's handoff and
+    # checks before a release: it must be the same job, on the smoke test's artifact.
+    _assert_hands_off_dist_by_id(CI_WORKFLOW, "smoke-test", "verify")
+    release = _workflow(RELEASE_WORKFLOW)["jobs"]["verify"]
+    ci = _workflow(CI_WORKFLOW)["jobs"]["verify"]
+    on_the_release_artifact = json.loads(json.dumps(ci["steps"]).replace("needs.smoke-test.", "needs.build."))
+    assert on_the_release_artifact == release["steps"], "CI's verify runs the release's verify steps"
+    assert ci["permissions"] == release["permissions"] == {}
+    # The upload too: the same pinned commit in CI and in the release.
     release_uses = set(_USES_RE.findall(RELEASE_WORKFLOW.read_text(encoding="utf-8")))
     for action in ("actions/upload-artifact@", "actions/download-artifact@"):
-        ci = {use for use in _USES_RE.findall(CI_WORKFLOW.read_text(encoding="utf-8")) if use[0].startswith(action)}
-        release = {use for use in release_uses if use[0].startswith(action)}
-        assert ci == release and len(ci) == 1, f"{action}: CI and the release pin the same commit"
+        ci_uses = {
+            use for use in _USES_RE.findall(CI_WORKFLOW.read_text(encoding="utf-8")) if use[0].startswith(action)
+        }
+        release_pins = {use for use in release_uses if use[0].startswith(action)}
+        assert ci_uses == release_pins and len(ci_uses) == 1, f"{action}: CI and the release pin the same commit"
 
 
 @pytest.mark.parametrize("job", RELEASE_JOBS)
 def test_the_release_jobs_never_restore_a_shared_cache(job: str) -> None:
-    # What reaches PyPI is built in `build` and uploaded from `publish`: a cache another job
-    # saved must reach neither.
+    # What reaches PyPI is built in `build`, checked in `verify` and uploaded from `publish`: a
+    # cache another job saved must reach none of them.
     where = f"release-please.yml/{job}"
     block = _jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))[job]
     setup_uv = [step for step in _steps(block) if _SETUP_UV in step]
@@ -272,6 +323,8 @@ def test_ci_keys_the_uv_cache_on_the_lockfile() -> None:
     setup_uv = [(name, step) for name, job in jobs.items() for step in _steps(job) if _SETUP_UV in step]
     assert setup_uv, "ci.yml sets up uv"
     for name, step in setup_uv:
+        if _ENABLE_CACHE_FALSE_RE.search(step):
+            continue  # no cache to key (CI's verify mirrors the release, which caches nothing)
         assert re.search(r"^\s+cache-dependency-glob:\s*uv\.lock\s*$", step, re.MULTILINE), (
             f"ci.yml/{name}: the default glob hashes pyproject.toml, which every release rewrites"
         )
@@ -285,19 +338,6 @@ def test_the_smoke_test_imports_the_server_without_dev_dependencies() -> None:
     project_runs = [run for run in runs if run.startswith("uv run") and "--no-project" not in run]
     assert project_runs, "the smoke test runs the import check"
     assert all(run.startswith("uv run --no-sync ") for run in project_runs), project_runs
-
-
-def test_ci_builds_and_imports_the_distributions() -> None:
-    # The release's build job only builds. The smoke test builds the same way and then installs
-    # each distribution in a fresh environment and imports the server, the way `uvx` will, so a
-    # packaging mistake fails on a PR or on the push to main and not on the way to PyPI.
-    smoke = _runs(_jobs(CI_WORKFLOW.read_text(encoding="utf-8"))["smoke-test"])
-    assert "uv build" in smoke, "the smoke test builds the distributions"
-    after = smoke[smoke.index("uv build") + 1 :]
-    for dist in ("dist/*.whl", "dist/*.tar.gz"):
-        assert any(run.startswith(f"uv run --isolated --no-project --with {dist} ") for run in after), (
-            f"the smoke test imports the server from {dist} in a fresh environment"
-        )
 
 
 def test_release_please_ignores_pull_request_overrides() -> None:

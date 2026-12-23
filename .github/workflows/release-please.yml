@@ -23,12 +23,10 @@ jobs:
 
   # Builds the sdist and the wheel in a job that CANNOT mint the OIDC token. `uv build` installs
   # the build backend (hatchling, unpinned in pyproject.toml) from PyPI and runs it, so code
-  # fetched at build time never runs where the publishing credential exists. The publish job
-  # below only uploads what this job built (uv's guide for trusted publishing does the same).
-  # What reaches PyPI comes out of this job, so it gets the same uv as the publish job, never
-  # restores a cache another job saved, and runs nothing but `uv build`. The checks that install
-  # the built distributions run in CI's smoke test, on every PR and every push to main: here,
-  # their unpinned runtime dependencies would run next to the artifact.
+  # fetched at build time never runs where the publishing credential exists (uv's guide for
+  # trusted publishing splits the jobs the same way). What reaches PyPI comes out of this job,
+  # so it gets the same checksummed uv as the publish job, never restores a cache another job
+  # saved, and runs nothing but `uv build` and the upload.
   build:
     needs: release-please
     if: ${{ needs.release-please.outputs.releases_created == 'true' }}
@@ -53,11 +51,10 @@ jobs:
           version: latest-known
           require-checksums: true
       - run: uv build
-      # Uploaded right after the build, and `publish` downloads it by this artifact's ID, never
-      # by name. Anything that ran here (the build backend is unpinned) can still reach the
-      # runner's artifact token from later steps, delete the artifact and upload another under
-      # the same name. The ID changes when that happens, so the download fails and nothing
-      # is published.
+      # Uploaded right after the build. `verify` and `publish` download this artifact by its
+      # ID, never by name: a later job can delete it and upload another under the same name,
+      # and the ID then no longer exists, so the download fails. (Only the build backend runs
+      # before this step, and it writes dist/ anyway.)
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -65,21 +62,59 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # Installs each built distribution in a fresh environment and imports the server, the way
+  # `uvx amazing-gmail-mcp` will, before anything reaches PyPI. This is the only check of the
+  # files `publish` uploads: release-please opens its PRs with GITHUB_TOKEN, which starts no
+  # CI, and on the release commit CI runs at the same time as this workflow. The imports run
+  # the runtime dependencies from PyPI, unpinned, so this job holds no permissions and works
+  # on its own download: at worst it deletes the artifact, and `publish` then fails. CI's
+  # `verify` job runs these same steps on every PR.
+  verify:
+    needs: [release-please, build]
+    if: ${{ needs.release-please.outputs.releases_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      # An empty ID would make download-artifact fetch every artifact of the run.
+      - env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+        run: echo "$ARTIFACT_ID" | grep -qxE '[0-9]+'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: dist/
+      # No checkout, so no .python-version here: `python-version` sets UV_PYTHON to the same
+      # version (a test keeps the two equal).
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          version: latest-known
+          require-checksums: true
+          python-version: "3.13"
+      - run: uv run --isolated --no-project --with dist/*.whl python -c "from gmail_mcp.server import mcp; print('wheel ok')"
+      - run: uv run --isolated --no-project --with dist/*.tar.gz python -c "from gmail_mcp.server import mcp; print('sdist ok')"
+
   # The ONE publish path: the PyPI trusted publisher for `amazing-gmail-mcp` is registered
   # against THIS workflow file, and this is its only job that holds `id-token: write`. There is
   # no workflow on `release: published` (a manual release from any tag would publish too).
   # Every action is pinned to a commit SHA: a retargeted tag must not be able to mint the OIDC
   # token. No checkout and no build: nothing from the repository and no build backend runs
-  # here, only the download of what `build` uploaded, setup-uv, and `uv publish`.
+  # here, only the download of what `build` uploaded, setup-uv, and `uv publish`. It waits for
+  # `verify`, so a distribution that does not import is never published.
   publish:
-    needs: [release-please, build]
+    needs: [release-please, build, verify]
     if: ${{ needs.release-please.outputs.releases_created == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
     steps:
-      # The download goes first so setup-uv does not find an empty workspace (it warns). By ID:
-      # exactly the artifact `build` uploaded, and its digest is checked against the server's.
+      # An empty ID would make download-artifact fetch every artifact of the run.
+      - env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+        run: echo "$ARTIFACT_ID" | grep -qxE '[0-9]+'
+      # The download goes before setup-uv so setup-uv does not find an empty workspace (it
+      # warns). By ID: exactly the artifact `build` uploaded, its digest checked against the
+      # server's.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build.outputs.artifact-id }}
