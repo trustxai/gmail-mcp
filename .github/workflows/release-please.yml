@@ -49,22 +49,26 @@ jobs:
           version: latest-known
           require-checksums: true
       - run: uv build
-      # Install each distribution in a fresh environment and import the server, the way
-      # `uvx amazing-gmail-mcp` will. CI's smoke test runs the same commands on every PR.
-      - run: uv run --isolated --no-project --with dist/*.whl python -c "from gmail_mcp.server import mcp; print('wheel ok')"
-      - run: uv run --isolated --no-project --with dist/*.tar.gz python -c "from gmail_mcp.server import mcp; print('sdist ok')"
+      # Uploaded right after the build, before anything else runs: the checks below install the
+      # runtime dependencies from PyPI (unpinned, not from uv.lock) and import them, and nothing
+      # they could write into dist/ may reach `uv publish`, which uploads every file there.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
+      # Install each distribution in a fresh environment and import the server, the way
+      # `uvx amazing-gmail-mcp` will. A failure here fails this job, so `publish` never runs.
+      # CI's smoke test runs the same commands on every PR.
+      - run: uv run --isolated --no-project --with dist/*.whl python -c "from gmail_mcp.server import mcp; print('wheel ok')"
+      - run: uv run --isolated --no-project --with dist/*.tar.gz python -c "from gmail_mcp.server import mcp; print('sdist ok')"
 
   # The ONE publish path: the PyPI trusted publisher for `amazing-gmail-mcp` is registered
   # against THIS workflow file, and this is its only job that holds `id-token: write`. There is
   # no workflow on `release: published` (a manual release from any tag would publish too).
   # Every action is pinned to a commit SHA: a retargeted tag must not be able to mint the OIDC
   # token. No checkout and no build: nothing from the repository and no build backend runs
-  # here, only setup-uv, the download of what `build` uploaded, and `uv publish`.
+  # here, only the download of what `build` uploaded, setup-uv, and `uv publish`.
   publish:
     needs: [release-please, build]
     if: ${{ needs.release-please.outputs.releases_created == 'true' }}
@@ -72,14 +76,15 @@ jobs:
     permissions:
       id-token: write
     steps:
+      # The download goes first so setup-uv does not find an empty workspace (it warns).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
       # Never restores a cache another job saved, and installs the same checksummed uv.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
           version: latest-known
           require-checksums: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist
-          path: dist/
       - run: uv publish

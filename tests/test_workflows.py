@@ -30,6 +30,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
@@ -42,7 +43,6 @@ _VERSION_COMMENT_RE = re.compile(r"\s+# v[0-9]+\.[0-9]+\.[0-9]+")
 # a step's `- ` at 6. Splitting on those keeps the test free of a YAML parser.
 _JOB_KEY_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$", re.MULTILINE)
 _STEP_START_RE = re.compile(r"^      - ", re.MULTILINE)
-_ID_TOKEN_WRITE_RE = re.compile(r"^\s+id-token:\s*write\s*$", re.MULTILINE)
 _ENABLE_CACHE_FALSE_RE = re.compile(r"^\s+enable-cache:\s*false\s*$", re.MULTILINE)
 _RUN_RE = re.compile(r"^\s+-?\s*run:\s*(.+?)\s*$", re.MULTILINE)
 _SETUP_UV = "astral-sh/setup-uv@"
@@ -77,6 +77,13 @@ def _runs(job: str) -> list[str]:
 def _actions(job: str) -> list[str]:
     """The actions a job uses, in order, without their `@<sha>`."""
     return [action.partition("@")[0] for action, _ in _USES_RE.findall(job)]
+
+
+def _can_mint_oidc(permissions: object) -> bool:
+    """Whether a `permissions:` value grants `id-token: write`: a map, or the `write-all` shorthand."""
+    if permissions == "write-all":
+        return True
+    return isinstance(permissions, dict) and permissions.get("id-token") == "write"
 
 
 def test_there_are_workflows_to_check() -> None:
@@ -130,12 +137,17 @@ def test_release_please_reads_its_config_and_manifest() -> None:
 
 
 def test_only_the_publish_job_can_mint_the_oidc_token() -> None:
+    # Parsed, not grepped: `write-all`, a quoted 'write', a trailing comment, a flow map and a
+    # workflow-level grant that a job without its own `permissions:` inherits all hand out the
+    # token. PyPI matches the trusted publisher on the repository and the workflow file, never
+    # on the job, so any job that can mint the token can publish.
     oidc_jobs: list[tuple[str, str]] = []
     for workflow in WORKFLOWS:
-        text = workflow.read_text(encoding="utf-8")
-        header, _, _ = text.partition("\njobs:\n")
-        assert "id-token" not in header, f"{workflow.name} grants id-token to every job"
-        oidc_jobs += [(workflow.name, name) for name, job in _jobs(text).items() if _ID_TOKEN_WRITE_RE.search(job)]
+        doc = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        default = doc.get("permissions")
+        for name, job in doc["jobs"].items():
+            if _can_mint_oidc(job["permissions"] if "permissions" in job else default):
+                oidc_jobs.append((workflow.name, name))
     assert oidc_jobs == [("release-please.yml", "publish")]
 
 
@@ -143,7 +155,7 @@ def test_the_publish_job_runs_no_build_and_no_repository_code() -> None:
     # `uv build` installs and runs the build backend from PyPI. With no checkout and no build,
     # nothing from the repository and nothing fetched at build time runs where the token exists.
     publish = _jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["publish"]
-    assert _actions(publish) == ["astral-sh/setup-uv", "actions/download-artifact"]
+    assert _actions(publish) == ["actions/download-artifact", "astral-sh/setup-uv"]
     assert _runs(publish) == ["uv publish"]
 
 
@@ -161,7 +173,10 @@ def test_the_publish_job_uploads_only_what_the_build_job_built() -> None:
     uploads = [i for i, step in enumerate(build) if "actions/upload-artifact@" in step]
     assert len(builds) == 1, "the build job runs `uv build` once"
     assert len(uploads) == 1, "the build job uploads one artifact"
-    assert builds[0] < uploads[0], "the build job uploads after it builds"
+    assert uploads[0] == builds[0] + 1, (
+        "the upload is the step right after `uv build`: the import checks install unpinned "
+        "dependencies from PyPI, and nothing they write to dist/ may reach `uv publish`"
+    )
     downloads = [step for step in _steps(jobs["publish"]) if "actions/download-artifact@" in step]
     assert len(downloads) == 1, "the publish job downloads one artifact"
     for step in (build[uploads[0]], downloads[0]):
