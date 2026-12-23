@@ -21,16 +21,17 @@ jobs:
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
 
-  # The ONE publish path: the PyPI trusted publisher for `amazing-gmail-mcp` is registered
-  # against THIS workflow and this job, chained to release-please. There is no workflow on
-  # `release: published` (a manual release from any tag would publish too). Every action is
-  # pinned to a commit SHA: a retargeted tag must not be able to mint the OIDC token.
-  publish:
+  # Builds the sdist and the wheel in a job that CANNOT mint the OIDC token. `uv build` installs
+  # the build backend (hatchling, unpinned in pyproject.toml) from PyPI and runs it, so code
+  # fetched at build time never runs where the publishing credential exists. The publish job
+  # below only uploads what this job built (uv's guide for trusted publishing does the same).
+  # What reaches PyPI comes out of this job, so it gets the same uv as the publish job and
+  # never restores a cache another job saved.
+  build:
     needs: release-please
     if: ${{ needs.release-please.outputs.releases_created == 'true' }}
     runs-on: ubuntu-latest
     permissions:
-      id-token: write
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,14 +40,46 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
-      # The job that can mint the OIDC token never restores a cache another job saved, and
-      # installs only a uv whose SHA-256 ships inside this pinned setup-uv: `latest` would
-      # resolve the version and check its archive against a manifest from the same download
-      # origin. uv moves forward when Dependabot bumps setup-uv.
+      # Only a uv whose SHA-256 ships inside this pinned setup-uv: `latest` would resolve the
+      # version and check its archive against a manifest from the same download origin. uv
+      # moves forward when Dependabot bumps setup-uv.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
           version: latest-known
           require-checksums: true
       - run: uv build
+      # Install each distribution in a fresh environment and import the server, the way
+      # `uvx amazing-gmail-mcp` will. CI's smoke test runs the same commands on every PR.
+      - run: uv run --isolated --no-project --with dist/*.whl python -c "from gmail_mcp.server import mcp; print('wheel ok')"
+      - run: uv run --isolated --no-project --with dist/*.tar.gz python -c "from gmail_mcp.server import mcp; print('sdist ok')"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # The ONE publish path: the PyPI trusted publisher for `amazing-gmail-mcp` is registered
+  # against THIS workflow file, and this is its only job that holds `id-token: write`. There is
+  # no workflow on `release: published` (a manual release from any tag would publish too).
+  # Every action is pinned to a commit SHA: a retargeted tag must not be able to mint the OIDC
+  # token. No checkout and no build: nothing from the repository and no build backend runs
+  # here, only setup-uv, the download of what `build` uploaded, and `uv publish`.
+  publish:
+    needs: [release-please, build]
+    if: ${{ needs.release-please.outputs.releases_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      # Never restores a cache another job saved, and installs the same checksummed uv.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          version: latest-known
+          require-checksums: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
       - run: uv publish

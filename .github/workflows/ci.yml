@@ -68,8 +68,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
-      # The same uv the publish job runs (release-please.yml), so every PR exercises that
-      # resolution: without this it would run for the first time on a real release.
+      # The same uv the release's build and publish jobs run (release-please.yml), so every PR
+      # exercises that resolution: without this it would run for the first time on a real release.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           cache-dependency-glob: uv.lock
@@ -80,3 +80,8 @@ jobs:
       # plain `uv run` syncs again with the default groups and puts the dev group back.
       - run: uv sync --frozen --no-dev
       - run: uv run --no-sync python -c "from gmail_mcp.server import mcp; print('import ok')"
+      # What the release's build job does before it uploads: build both distributions and import
+      # the server from each in a fresh environment. A packaging mistake fails here, not on PyPI.
+      - run: uv build
+      - run: uv run --isolated --no-project --with dist/*.whl python -c "from gmail_mcp.server import mcp; print('wheel ok')"
+      - run: uv run --isolated --no-project --with dist/*.tar.gz python -c "from gmail_mcp.server import mcp; print('sdist ok')"

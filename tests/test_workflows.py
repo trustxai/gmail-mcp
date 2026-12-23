@@ -5,16 +5,20 @@ PyPI trusted publishing: whoever moves the tag could mint the OIDC token and pub
 amazing-gmail-mcp. So every `uses:` is a full commit SHA with its `# vX.Y.Z` comment,
 Dependabot moves the pins weekly, and release-please.yml's chained job is the only publisher.
 
-Two more invariants of the release workflow: release-please-action gets no `release-type`
-input, so it reads release-please-config.json and the manifest (with the input it builds its
-config from the inputs alone, and a breaking change would cut 1.0.0); and the one job that
-holds `id-token: write` runs setup-uv with `enable-cache: false`, so it never restores a cache
-another job saved, and with `version: latest-known` + `require-checksums: true`, so the uv it
-runs is one whose SHA-256 ships inside the pinned setup-uv.
+More invariants of the release workflow. release-please-action gets no `release-type` input,
+so it reads release-please-config.json and the manifest (with the input it builds its config
+from the inputs alone, and a breaking change would cut 1.0.0). The distributions are built in a
+`build` job that cannot mint the OIDC token, because `uv build` installs and runs the build
+backend from PyPI; the `publish` job, the only one with `id-token: write`, checks nothing out
+and builds nothing: it downloads what `build` uploaded and runs `uv publish`. Both release jobs
+run setup-uv with `enable-cache: false`, so neither restores a cache another job saved, and
+with `version: latest-known` + `require-checksums: true` and no `checksum:` override, so the
+uv they run is one whose SHA-256 ships inside the pinned setup-uv.
 
-And three that keep the rest honest: CI keys the uv cache on uv.lock (release-please rewrites
+And four that keep the rest honest: CI keys the uv cache on uv.lock (release-please rewrites
 pyproject.toml on every release), the smoke test imports the server with runtime dependencies
-only, and release-please takes versions and changelog from commits, never from a PR body.
+only and then builds and imports both distributions exactly as the release's build job does,
+and release-please takes versions and changelog from commits, never from a PR body.
 Dependabot moves all the pins in one PR, a week after each release.
 """
 
@@ -40,6 +44,14 @@ _JOB_KEY_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$", re.MULTILINE)
 _STEP_START_RE = re.compile(r"^      - ", re.MULTILINE)
 _ID_TOKEN_WRITE_RE = re.compile(r"^\s+id-token:\s*write\s*$", re.MULTILINE)
 _ENABLE_CACHE_FALSE_RE = re.compile(r"^\s+enable-cache:\s*false\s*$", re.MULTILINE)
+_RUN_RE = re.compile(r"^\s+-?\s*run:\s*(.+?)\s*$", re.MULTILINE)
+_SETUP_UV = "astral-sh/setup-uv@"
+_RELEASE_GATE = "if: ${{ needs.release-please.outputs.releases_created == 'true' }}"
+# The jobs whose output reaches PyPI: `build` makes the distributions, `publish` uploads them.
+RELEASE_JOBS = ("build", "publish")
+# Every job that installs the uv a release runs: the two release jobs, and the smoke test that
+# exercises the same setup on every PR.
+CHECKSUMMED_UV_JOBS = [(RELEASE_WORKFLOW, "build"), (RELEASE_WORKFLOW, "publish"), (CI_WORKFLOW, "smoke-test")]
 
 
 def _jobs(text: str) -> dict[str, str]:
@@ -55,6 +67,16 @@ def _steps(job: str) -> list[str]:
     """A job block's steps, each from its `- ` to the next one."""
     starts = [match.start() for match in _STEP_START_RE.finditer(job)]
     return [job[start:end] for start, end in zip(starts, starts[1:] + [len(job)], strict=True)]
+
+
+def _runs(job: str) -> list[str]:
+    """A job's one-line `run:` commands, in order (a `run: |` block would show up as `|`)."""
+    return _RUN_RE.findall(job)
+
+
+def _actions(job: str) -> list[str]:
+    """The actions a job uses, in order, without their `@<sha>`."""
+    return [action.partition("@")[0] for action, _ in _USES_RE.findall(job)]
 
 
 def test_there_are_workflows_to_check() -> None:
@@ -107,56 +129,113 @@ def test_release_please_reads_its_config_and_manifest() -> None:
     assert manifest == {".": pyproject["project"]["version"]}
 
 
-def test_the_oidc_job_never_restores_a_shared_uv_cache() -> None:
-    oidc_jobs: dict[tuple[str, str], str] = {}
+def test_only_the_publish_job_can_mint_the_oidc_token() -> None:
+    oidc_jobs: list[tuple[str, str]] = []
     for workflow in WORKFLOWS:
         text = workflow.read_text(encoding="utf-8")
         header, _, _ = text.partition("\njobs:\n")
         assert "id-token" not in header, f"{workflow.name} grants id-token to every job"
-        for name, job in _jobs(text).items():
-            if _ID_TOKEN_WRITE_RE.search(job):
-                oidc_jobs[(workflow.name, name)] = job
-    assert list(oidc_jobs) == [("release-please.yml", "publish")]
-
-    setup_uv = [step for step in _steps(oidc_jobs[("release-please.yml", "publish")]) if "astral-sh/setup-uv@" in step]
-    assert setup_uv, "the publish job sets up uv"
-    for step in setup_uv:
-        assert _ENABLE_CACHE_FALSE_RE.search(step), "setup-uv in the OIDC job needs `enable-cache: false`"
+        oidc_jobs += [(workflow.name, name) for name, job in _jobs(text).items() if _ID_TOKEN_WRITE_RE.search(job)]
+    assert oidc_jobs == [("release-please.yml", "publish")]
 
 
-def test_the_oidc_job_installs_only_a_uv_whose_checksum_setup_uv_ships() -> None:
-    # The smoke test runs the same setup so every PR exercises it, not only a real release.
+def test_the_publish_job_runs_no_build_and_no_repository_code() -> None:
+    # `uv build` installs and runs the build backend from PyPI. With no checkout and no build,
+    # nothing from the repository and nothing fetched at build time runs where the token exists.
     publish = _jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["publish"]
-    smoke = _jobs(CI_WORKFLOW.read_text(encoding="utf-8"))["smoke-test"]
-    setup_uv = [step for job in (publish, smoke) for step in _steps(job) if "astral-sh/setup-uv@" in step]
-    assert len(setup_uv) == 2, "the publish job and the smoke test each set up uv once"
+    assert _actions(publish) == ["astral-sh/setup-uv", "actions/download-artifact"]
+    assert _runs(publish) == ["uv publish"]
+
+
+def test_the_publish_job_uploads_only_what_the_build_job_built() -> None:
+    jobs = _jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    for name in RELEASE_JOBS:
+        assert re.search(rf"^    {re.escape(_RELEASE_GATE)}\s*$", jobs[name], re.MULTILINE), (
+            f"release-please.yml/{name} runs only when release-please cut a release"
+        )
+    assert re.search(r"^    needs:\s*release-please\s*$", jobs["build"], re.MULTILINE)
+    assert re.search(r"^    needs:\s*\[release-please, build\]\s*$", jobs["publish"], re.MULTILINE)
+
+    build = _steps(jobs["build"])
+    builds = [i for i, step in enumerate(build) if re.search(r"^      - run: uv build\s*$", step, re.MULTILINE)]
+    uploads = [i for i, step in enumerate(build) if "actions/upload-artifact@" in step]
+    assert len(builds) == 1, "the build job runs `uv build` once"
+    assert len(uploads) == 1, "the build job uploads one artifact"
+    assert builds[0] < uploads[0], "the build job uploads after it builds"
+    downloads = [step for step in _steps(jobs["publish"]) if "actions/download-artifact@" in step]
+    assert len(downloads) == 1, "the publish job downloads one artifact"
+    for step in (build[uploads[0]], downloads[0]):
+        assert re.search(r"^\s+name:\s*dist\s*$", step, re.MULTILINE), step
+        assert re.search(r"^\s+path:\s*dist/\s*$", step, re.MULTILINE), step
+    assert re.search(r"^\s+if-no-files-found:\s*error\s*$", build[uploads[0]], re.MULTILINE), (
+        "an empty upload must fail the build job, not reach `uv publish`"
+    )
+
+
+@pytest.mark.parametrize("job", RELEASE_JOBS)
+def test_the_release_jobs_never_restore_a_shared_cache(job: str) -> None:
+    # What reaches PyPI is built in `build` and uploaded from `publish`: a cache another job
+    # saved must reach neither.
+    where = f"release-please.yml/{job}"
+    block = _jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))[job]
+    setup_uv = [step for step in _steps(block) if _SETUP_UV in step]
+    assert setup_uv, f"{where} sets up uv"
     for step in setup_uv:
-        assert re.search(r"^\s+version:\s*latest-known\s*$", step, re.MULTILINE), (
-            "`latest` checks the archive against a manifest from the same download origin"
-        )
-        assert re.search(r"^\s+require-checksums:\s*true\s*$", step, re.MULTILINE), (
-            "setup-uv in the OIDC job needs `require-checksums: true`"
-        )
+        assert _ENABLE_CACHE_FALSE_RE.search(step), f"{where}: setup-uv needs `enable-cache: false`"
+    assert "actions/cache" not in _actions(block), f"{where} restores a cache"
+    assert not re.search(r"^\s+cache:", block, re.MULTILINE), f"{where}: setup-python's `cache:` restores a cache"
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job"), CHECKSUMMED_UV_JOBS, ids=[f"{path.name}/{job}" for path, job in CHECKSUMMED_UV_JOBS]
+)
+def test_the_release_uv_is_one_whose_checksum_setup_uv_ships(workflow: Path, job: str) -> None:
+    where = f"{workflow.name}/{job}"
+    setup_uv = [step for step in _steps(_jobs(workflow.read_text(encoding="utf-8"))[job]) if _SETUP_UV in step]
+    assert len(setup_uv) == 1, f"{where} sets up uv exactly once"
+    (step,) = setup_uv
+    assert re.search(r"^\s+version:\s*latest-known\s*$", step, re.MULTILINE), (
+        f"{where}: `latest` checks the archive against a manifest from the same download origin"
+    )
+    assert re.search(r"^\s+require-checksums:\s*true\s*$", step, re.MULTILINE), (
+        f"{where}: setup-uv needs `require-checksums: true`"
+    )
+    assert not re.search(r"^\s+checksum:", step, re.MULTILINE), (
+        f"{where}: a `checksum:` input replaces the SHA-256 that setup-uv ships"
+    )
 
 
 def test_ci_keys_the_uv_cache_on_the_lockfile() -> None:
     jobs = _jobs(CI_WORKFLOW.read_text(encoding="utf-8"))
-    setup_uv = {name: step for name, job in jobs.items() for step in _steps(job) if "astral-sh/setup-uv@" in step}
+    setup_uv = [(name, step) for name, job in jobs.items() for step in _steps(job) if _SETUP_UV in step]
     assert setup_uv, "ci.yml sets up uv"
-    for name, step in setup_uv.items():
+    for name, step in setup_uv:
         assert re.search(r"^\s+cache-dependency-glob:\s*uv\.lock\s*$", step, re.MULTILINE), (
-            f"{name}: the default glob hashes pyproject.toml, which every release rewrites"
+            f"ci.yml/{name}: the default glob hashes pyproject.toml, which every release rewrites"
         )
 
 
 def test_the_smoke_test_imports_the_server_without_dev_dependencies() -> None:
-    job = _jobs(CI_WORKFLOW.read_text(encoding="utf-8"))["smoke-test"]
-    syncs = [line.strip() for line in job.splitlines() if line.strip().startswith("- run: uv sync")]
-    assert syncs == ["- run: uv sync --frozen --no-dev"]
-    # A plain `uv run` syncs again with the default groups, dev included.
-    runs = [line.strip() for line in job.splitlines() if line.strip().startswith("- run: uv run")]
-    assert runs, "the smoke test runs the import check"
-    assert all(run.startswith("- run: uv run --no-sync ") for run in runs), runs
+    runs = _runs(_jobs(CI_WORKFLOW.read_text(encoding="utf-8"))["smoke-test"])
+    assert [run for run in runs if run.startswith("uv sync")] == ["uv sync --frozen --no-dev"]
+    # A plain `uv run` syncs the project again with the default groups, dev included. The checks
+    # that install a built distribution use no project environment at all (`--no-project`).
+    project_runs = [run for run in runs if run.startswith("uv run") and "--no-project" not in run]
+    assert project_runs, "the smoke test runs the import check"
+    assert all(run.startswith("uv run --no-sync ") for run in project_runs), project_runs
+
+
+def test_ci_builds_and_imports_the_distributions_the_release_builds() -> None:
+    # The release's build job runs for the first time on a real release. The smoke test runs its
+    # commands on every PR, so a packaging mistake fails in CI and not on the way to PyPI.
+    release = _runs(_jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["build"])
+    assert release[0] == "uv build", "the build job builds both distributions first"
+    for dist in ("dist/*.whl", "dist/*.tar.gz"):
+        assert any(f"--isolated --no-project --with {dist} " in run for run in release), (
+            f"the build job imports the server from {dist} in a fresh environment"
+        )
+    smoke = _runs(_jobs(CI_WORKFLOW.read_text(encoding="utf-8"))["smoke-test"])
+    assert smoke[-len(release) :] == release, "the smoke test ends with what the release's build job runs"
 
 
 def test_release_please_ignores_pull_request_overrides() -> None:
