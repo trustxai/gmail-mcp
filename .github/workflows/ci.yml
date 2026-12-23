@@ -20,6 +20,8 @@ jobs:
         with:
           python-version-file: ".python-version"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          cache-dependency-glob: uv.lock
       - run: uv sync --frozen --group dev
       - run: uv run ruff check src/ tests/
       - run: uv run ruff format --check src/ tests/
@@ -34,6 +36,8 @@ jobs:
         with:
           python-version-file: ".python-version"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          cache-dependency-glob: uv.lock
       - run: uv sync --frozen --group dev
       - run: uv run mypy src/
 
@@ -47,6 +51,8 @@ jobs:
         with:
           python-version-file: ".python-version"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          cache-dependency-glob: uv.lock
       - run: uv sync --frozen --group dev
       # No GMAIL_REFRESH_TOKEN exists in CI: the read-only `live` tests are deselected here
       # (and conftest.py skips them anyway without a token).
@@ -62,6 +68,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
+      # The same uv the publish job runs (release-please.yml), so every PR exercises that
+      # resolution: without this it would run for the first time on a real release.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: uv sync --frozen
+        with:
+          cache-dependency-glob: uv.lock
+          version: latest-known
+          require-checksums: true
+      # Runtime dependencies only: `uv sync` installs the dev group by default, which would
+      # hide a runtime import that only a dev tool pulls in.
+      - run: uv sync --frozen --no-dev
       - run: uv run python -c "from gmail_mcp.server import mcp; print('import ok')"

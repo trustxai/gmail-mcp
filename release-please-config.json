@@ -1,4 +1,5 @@
 {
+  "ignore-pull-request-overrides": true,
   "packages": {
     ".": {
       "release-type": "python",
