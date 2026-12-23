@@ -6,5 +6,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A release is considered a week after it ships (upstream sometimes re-cuts a broken one
+    # within days), and all the pins move in one PR instead of one PR per action.
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     commit-message:
       prefix: ci
