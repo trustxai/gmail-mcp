@@ -8,17 +8,19 @@ Dependabot moves the pins weekly, and release-please.yml's chained job is the on
 More invariants of the release workflow. release-please-action gets no `release-type` input,
 so it reads release-please-config.json and the manifest (with the input it builds its config
 from the inputs alone, and a breaking change would cut 1.0.0). The distributions are built in a
-`build` job that cannot mint the OIDC token, because `uv build` installs and runs the build
-backend from PyPI; the `publish` job, the only one with `id-token: write`, checks nothing out
-and builds nothing: it downloads what `build` uploaded and runs `uv publish`. Both release jobs
+`build` job that cannot mint the OIDC token and runs nothing but `uv build`, because that
+installs and runs the build backend from PyPI; the `publish` job, the only one with
+`id-token: write`, checks nothing out and builds nothing: it downloads, by artifact ID, exactly
+what `build` uploaded (a replaced artifact gets a new ID) and runs `uv publish`. Both release jobs
 run setup-uv with `enable-cache: false`, so neither restores a cache another job saved, and
 with `version: latest-known` + `require-checksums: true` and no `checksum:` override, so the
 uv they run is one whose SHA-256 ships inside the pinned setup-uv.
 
 And four that keep the rest honest: CI keys the uv cache on uv.lock (release-please rewrites
 pyproject.toml on every release), the smoke test imports the server with runtime dependencies
-only and then builds and imports both distributions exactly as the release's build job does,
-and release-please takes versions and changelog from commits, never from a PR body.
+only and then builds and imports both distributions, a `dist-handoff` job downloads its
+artifact by ID the way `publish` does, and release-please takes versions and changelog from
+commits, never from a PR body.
 Dependabot moves all the pins in one PR, a week after each release.
 """
 
@@ -28,6 +30,7 @@ import json
 import re
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -40,7 +43,9 @@ _USES_RE = re.compile(r"^\s*-?\s*uses:\s*(\S+)(.*)$", re.MULTILINE)
 _PINNED_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}")
 _VERSION_COMMENT_RE = re.compile(r"\s+# v[0-9]+\.[0-9]+\.[0-9]+")
 # The workflows are block YAML with 2-space indents: a job id sits at 2 spaces under `jobs:`,
-# a step's `- ` at 6. Splitting on those keeps the test free of a YAML parser.
+# a step's `- ` at 6. The regex helpers read the text as written (comments, step order, the
+# `# vX.Y.Z` after a pin); permissions and the artifact handoff are read from the parsed YAML,
+# where every spelling of a value means the same thing.
 _JOB_KEY_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$", re.MULTILINE)
 _STEP_START_RE = re.compile(r"^      - ", re.MULTILINE)
 _ENABLE_CACHE_FALSE_RE = re.compile(r"^\s+enable-cache:\s*false\s*$", re.MULTILINE)
@@ -77,6 +82,47 @@ def _runs(job: str) -> list[str]:
 def _actions(job: str) -> list[str]:
     """The actions a job uses, in order, without their `@<sha>`."""
     return [action.partition("@")[0] for action, _ in _USES_RE.findall(job)]
+
+
+def _workflow(path: Path) -> dict[str, Any]:
+    """A workflow file, parsed."""
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(doc, dict), path.name
+    return doc
+
+
+def _assert_hands_off_dist_by_id(workflow: Path, producer: str, consumer: str) -> None:
+    """`producer` uploads dist/ right after `uv build` and exports the artifact's ID; `consumer`
+    downloads exactly that ID. By name, a step that runs after the upload could delete the
+    artifact and upload another under the same name; by ID, the download then fails."""
+    jobs = _workflow(workflow)["jobs"]
+    where = f"{workflow.name}: {producer} -> {consumer}"
+    steps = jobs[producer]["steps"]
+    uploads = [i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/upload-artifact@")]
+    assert len(uploads) == 1, f"{where}: {producer} uploads one artifact"
+    (index,) = uploads
+    upload = steps[index]
+    assert index > 0 and steps[index - 1].get("run") == "uv build", (
+        f"{where}: the upload is the step right after `uv build`, before anything else can write to dist/"
+    )
+    assert upload["with"]["path"] == "dist/", where
+    assert upload["with"]["if-no-files-found"] == "error", f"{where}: an empty upload must fail {producer}"
+    assert upload.get("id"), f"{where}: the upload step needs an id to export the artifact's ID"
+    expected_output = "${{ steps." + upload["id"] + ".outputs.artifact-id }}"
+    assert jobs[producer].get("outputs", {}).get("artifact-id") == expected_output, (
+        f"{where}: {producer} exports the uploaded artifact's ID"
+    )
+
+    downloads = [
+        step for step in jobs[consumer]["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@")
+    ]
+    assert len(downloads) == 1, f"{where}: {consumer} downloads one artifact"
+    assert downloads[0]["with"] == {
+        "artifact-ids": "${{ needs." + producer + ".outputs.artifact-id }}",
+        "path": "dist/",
+    }, f"{where}: download by the ID {producer} exported, never by name"
+    needs = jobs[consumer]["needs"]
+    assert producer in ([needs] if isinstance(needs, str) else needs), f"{where}: {consumer} needs {producer}"
 
 
 def _can_mint_oidc(permissions: object) -> bool:
@@ -167,24 +213,25 @@ def test_the_publish_job_uploads_only_what_the_build_job_built() -> None:
         )
     assert re.search(r"^    needs:\s*release-please\s*$", jobs["build"], re.MULTILINE)
     assert re.search(r"^    needs:\s*\[release-please, build\]\s*$", jobs["publish"], re.MULTILINE)
+    _assert_hands_off_dist_by_id(RELEASE_WORKFLOW, "build", "publish")
 
-    build = _steps(jobs["build"])
-    builds = [i for i, step in enumerate(build) if re.search(r"^      - run: uv build\s*$", step, re.MULTILINE)]
-    uploads = [i for i, step in enumerate(build) if "actions/upload-artifact@" in step]
-    assert len(builds) == 1, "the build job runs `uv build` once"
-    assert len(uploads) == 1, "the build job uploads one artifact"
-    assert uploads[0] == builds[0] + 1, (
-        "the upload is the step right after `uv build`: the import checks install unpinned "
-        "dependencies from PyPI, and nothing they write to dist/ may reach `uv publish`"
-    )
-    downloads = [step for step in _steps(jobs["publish"]) if "actions/download-artifact@" in step]
-    assert len(downloads) == 1, "the publish job downloads one artifact"
-    for step in (build[uploads[0]], downloads[0]):
-        assert re.search(r"^\s+name:\s*dist\s*$", step, re.MULTILINE), step
-        assert re.search(r"^\s+path:\s*dist/\s*$", step, re.MULTILINE), step
-    assert re.search(r"^\s+if-no-files-found:\s*error\s*$", build[uploads[0]], re.MULTILINE), (
-        "an empty upload must fail the build job, not reach `uv publish`"
-    )
+
+def test_the_build_job_runs_nothing_but_the_build() -> None:
+    # Whatever runs in `build` can reach the runner's artifact token. The checks that install the
+    # built distributions (and their unpinned dependencies) run in CI's smoke test instead.
+    assert _runs(_jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["build"]) == ["uv build"]
+
+
+def test_ci_runs_the_publish_handoff_on_every_pr() -> None:
+    _assert_hands_off_dist_by_id(CI_WORKFLOW, "smoke-test", "dist-handoff")
+    handoff = _workflow(CI_WORKFLOW)["jobs"]["dist-handoff"]
+    assert handoff["permissions"] == {}, "the handoff job downloads with no token permissions, like publish"
+    # The same pinned artifact actions as the release, so CI exercises what a release will run.
+    release_uses = set(_USES_RE.findall(RELEASE_WORKFLOW.read_text(encoding="utf-8")))
+    for action in ("actions/upload-artifact@", "actions/download-artifact@"):
+        ci = {use for use in _USES_RE.findall(CI_WORKFLOW.read_text(encoding="utf-8")) if use[0].startswith(action)}
+        release = {use for use in release_uses if use[0].startswith(action)}
+        assert ci == release and len(ci) == 1, f"{action}: CI and the release pin the same commit"
 
 
 @pytest.mark.parametrize("job", RELEASE_JOBS)
@@ -240,17 +287,17 @@ def test_the_smoke_test_imports_the_server_without_dev_dependencies() -> None:
     assert all(run.startswith("uv run --no-sync ") for run in project_runs), project_runs
 
 
-def test_ci_builds_and_imports_the_distributions_the_release_builds() -> None:
-    # The release's build job runs for the first time on a real release. The smoke test runs its
-    # commands on every PR, so a packaging mistake fails in CI and not on the way to PyPI.
-    release = _runs(_jobs(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["build"])
-    assert release[0] == "uv build", "the build job builds both distributions first"
-    for dist in ("dist/*.whl", "dist/*.tar.gz"):
-        assert any(f"--isolated --no-project --with {dist} " in run for run in release), (
-            f"the build job imports the server from {dist} in a fresh environment"
-        )
+def test_ci_builds_and_imports_the_distributions() -> None:
+    # The release's build job only builds. The smoke test builds the same way and then installs
+    # each distribution in a fresh environment and imports the server, the way `uvx` will, so a
+    # packaging mistake fails on a PR or on the push to main and not on the way to PyPI.
     smoke = _runs(_jobs(CI_WORKFLOW.read_text(encoding="utf-8"))["smoke-test"])
-    assert smoke[-len(release) :] == release, "the smoke test ends with what the release's build job runs"
+    assert "uv build" in smoke, "the smoke test builds the distributions"
+    after = smoke[smoke.index("uv build") + 1 :]
+    for dist in ("dist/*.whl", "dist/*.tar.gz"):
+        assert any(run.startswith(f"uv run --isolated --no-project --with {dist} ") for run in after), (
+            f"the smoke test imports the server from {dist} in a fresh environment"
+        )
 
 
 def test_release_please_ignores_pull_request_overrides() -> None:

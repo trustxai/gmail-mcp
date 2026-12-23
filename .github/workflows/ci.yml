@@ -61,6 +61,8 @@ jobs:
 
   smoke-test:
     runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,8 +82,30 @@ jobs:
       # plain `uv run` syncs again with the default groups and puts the dev group back.
       - run: uv sync --frozen --no-dev
       - run: uv run --no-sync python -c "from gmail_mcp.server import mcp; print('import ok')"
-      # What the release's build job does before it uploads: build both distributions and import
-      # the server from each in a fresh environment. A packaging mistake fails here, not on PyPI.
+      # The release's build job runs `uv build` and uploads dist/, as here. The import from each
+      # distribution, in a fresh environment, runs only in CI (it installs unpinned dependencies),
+      # so a packaging mistake fails on a PR or on the push to main, not on PyPI.
       - run: uv build
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
       - run: uv run --isolated --no-project --with dist/*.whl python -c "from gmail_mcp.server import mcp; print('wheel ok')"
       - run: uv run --isolated --no-project --with dist/*.tar.gz python -c "from gmail_mcp.server import mcp; print('sdist ok')"
+
+  # The release's publish job downloads dist/ by the artifact ID its build job exported, with no
+  # token permission but id-token. This job does the same with the smoke test's artifact and no
+  # permissions at all, so the handoff runs on every PR instead of first on a real release.
+  dist-handoff:
+    needs: smoke-test
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.smoke-test.outputs.artifact-id }}
+          path: dist/
+      - run: ls -l dist/*.whl dist/*.tar.gz
